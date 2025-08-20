@@ -1,0 +1,9 @@
+This file keeps logs of the changes made regrading code improvements made:
+
+
+for webapp.py:
+1. Removed unused variables.
+2. added some layer of security in operations.
+3. used constants for multiple occurrences.
+4. removed unused parameters from functions.
+5. divided big methods into smaller helper methods to reduce cognitive complexity.

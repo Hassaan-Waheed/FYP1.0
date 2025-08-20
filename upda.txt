@@ -1,0 +1,1069 @@
+from flask import Flask, render_template, request, url_for, send_from_directory, abort, Response, session, redirect, jsonify
+from flask_sqlalchemy import SQLAlchemy
+from werkzeug.security import generate_password_hash, check_password_hash
+from functools import wraps
+import os
+import cv2
+import torch
+import numpy as np
+import re
+from werkzeug.utils import secure_filename
+from ultralytics import YOLO
+import easyocr
+import pytesseract
+import logging
+from datetime import datetime
+from threading import Lock
+import time
+from collections import Counter
+from dotenv import load_dotenv
+
+# Load environment variables
+load_dotenv()
+
+# Initialize Flask app
+app = Flask(__name__, static_folder='static', template_folder='templates')
+
+# Database Configuration
+app.config['SQLALCHEMY_DATABASE_URI'] = os.getenv('DB_URI', 'mysql+pymysql://root:@localhost/vehicle_db')
+app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
+app.secret_key = os.getenv('SECRET_KEY', 'your-secret-key-here')
+db = SQLAlchemy(app)
+
+# Database Models
+class User(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    username = db.Column(db.String(80), unique=True, nullable=False)
+    email = db.Column(db.String(120), unique=True, nullable=False)
+    password = db.Column(db.String(200), nullable=False)
+    created_at = db.Column(db.DateTime, default=datetime.now)
+    role = db.Column(db.String(20), default='user')
+
+class DetectionLog(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False)
+    plate_number = db.Column(db.String(20), nullable=False)
+    confidence = db.Column(db.Float, nullable=False)
+    image_path = db.Column(db.String(200), nullable=False)
+    timestamp = db.Column(db.DateTime, default=datetime.now)
+    location = db.Column(db.String(100), default='Unknown')  # Default location
+    status = db.Column(db.String(20), default='pending')
+    detection_type = db.Column(db.String(20), default='overloaded')  # New field for detection type
+    user = db.relationship('User', backref=db.backref('detections', lazy=True))
+
+# Auth Decorator
+def login_required(role="user"):
+    def decorator(f):
+        @wraps(f)
+        def decorated_function(*args, **kwargs):
+            if 'user_id' not in session:
+                return redirect(url_for('login'))
+            user = User.query.get(session['user_id'])
+            if user.role != role and role != "any":
+                abort(403)
+            return f(*args, **kwargs)
+        return decorated_function
+    return decorator
+
+# Authentication Routes
+@app.route('/register', methods=['GET', 'POST'])
+def register():
+    if request.method == 'POST':
+        username = request.form['username']
+        email = request.form['email']
+        password = generate_password_hash(request.form['password'])
+        new_user = User(username=username, email=email, password=password)
+        db.session.add(new_user)
+        db.session.commit()
+        return redirect(url_for('login'))
+    return render_template('auth/register.html')
+
+@app.route('/login', methods=['GET', 'POST'])
+def login():
+    if request.method == 'POST':
+        user = User.query.filter_by(email=request.form['email']).first()
+        if user and check_password_hash(user.password, request.form['password']):
+            session['user_id'] = user.id
+            return redirect(url_for('dashboard'))
+        return render_template('auth/login.html', error='Invalid credentials')
+    return render_template('auth/login.html')
+
+@app.route('/logout')
+def logout():
+    session.pop('user_id', None)
+    return redirect(url_for('handle_requests'))
+
+# Update the dashboard route to include needed variables
+@app.route('/dashboard')
+@login_required()
+def dashboard():
+    total_detections = DetectionLog.query.filter_by(user_id=session['user_id']).count()
+    recent_detections = DetectionLog.query.filter_by(user_id=session['user_id'])\
+        .order_by(DetectionLog.timestamp.desc())\
+        .limit(5)\
+        .all()
+    return render_template('dashboard.html', 
+                         total_detections=total_detections,
+                         recent_detections=recent_detections)
+
+@app.route('/detection-records')
+@login_required()
+def detection_records():
+    page = request.args.get('page', 1, type=int)
+    plate_filter = request.args.get('plate', '')
+    date_filter = request.args.get('date', '')
+    location_filter = request.args.get('location', '')
+    type_filter = request.args.get('type', '')  # New filter for detection type
+    
+    query = DetectionLog.query.filter_by(user_id=session['user_id'])
+    
+    if plate_filter:
+        query = query.filter(DetectionLog.plate_number.ilike(f'%{plate_filter}%'))
+    if date_filter:
+        query = query.filter(db.func.date(DetectionLog.timestamp) == date_filter)
+    if location_filter:
+        query = query.filter(DetectionLog.location.ilike(f'%{location_filter}%'))
+    if type_filter:
+        query = query.filter(DetectionLog.detection_type == type_filter)
+    
+    detections = query.paginate(page=page, per_page=10)
+    current_user = User.query.get(session['user_id'])
+    
+    return render_template('detection_records.html', 
+                          detections=detections,
+                          current_user=current_user)
+
+@app.route('/update-status/<int:detection_id>', methods=['POST'])
+@login_required()
+def update_status(detection_id):
+    detection = DetectionLog.query.get_or_404(detection_id)
+    
+    # Check if the detection belongs to the current user
+    if detection.user_id != session['user_id']:
+        return jsonify({'success': False, 'message': 'Unauthorized'}), 403
+    
+    # Update status
+    detection.status = 'approved' if detection.status == 'pending' else 'pending'
+    db.session.commit()
+    
+    return jsonify({
+        'success': True, 
+        'new_status': detection.status
+    })
+
+@app.route('/', methods=['GET', 'POST'])
+def handle_requests():
+    if request.method == 'POST':
+        if 'user_id' not in session:
+            return redirect(url_for('login'))
+        # Process upload and return directly to dashboard with results
+        return process_upload()
+    if 'user_id' in session:
+        return redirect(url_for('dashboard'))
+    return render_template('index.html')
+
+# Configuration and Utilities
+UPLOAD_FOLDER = os.path.join('static', 'uploads')
+RESULTS_FOLDER = os.path.join('static', 'results')
+OCR_FOLDER = os.path.join('static', 'ocr_results')
+DEBUG_FOLDER = os.path.join('static', 'debug')
+
+os.makedirs(UPLOAD_FOLDER, exist_ok=True)
+os.makedirs(RESULTS_FOLDER, exist_ok=True)
+os.makedirs(OCR_FOLDER, exist_ok=True)
+os.makedirs(DEBUG_FOLDER, exist_ok=True)
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("VehicleInspector")
+file_handler = logging.FileHandler('app.log')
+file_handler.setLevel(logging.INFO)
+logger.addHandler(file_handler)
+
+device = torch.device("cuda" if torch.cuda.is_available() else 
+                     "mps" if torch.backends.mps.is_available() else "cpu")
+logger.info(f"Using device: {device}")
+
+try:
+    logger.info("Loading detection models...")
+    overload_model = YOLO('best_overload.pt').to(device)
+    overcrowded_model = YOLO('best_overcrowded.pt').to(device)  # New model for overcrowded bikes
+    plate_model = YOLO('best_plate.pt').to(device)
+    reader = easyocr.Reader(['en'])
+except Exception as e:
+    logger.error(f"Model loading failed: {str(e)}")
+    raise
+
+# Camera Handling
+camera = None
+camera_lock = Lock()
+is_camera_active = False
+
+# Image Processing Functions
+def preprocess_plate(plate_img):
+    try:
+        h, w = plate_img.shape[:2]
+        if h < 50 or w < 100:
+            plate_img = cv2.resize(plate_img, (w*2, h*2), interpolation=cv2.INTER_CUBIC)
+        gray = cv2.cvtColor(plate_img, cv2.COLOR_BGR2GRAY)
+        clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
+        clahe_img = clahe.apply(gray)
+        denoised = cv2.fastNlMeansDenoising(clahe_img, None, 10, 7, 21)
+        thresh = cv2.adaptiveThreshold(denoised, 255, 
+                                     cv2.ADAPTIVE_THRESH_GAUSSIAN_C, 
+                                     cv2.THRESH_BINARY_INV, 11, 2)
+        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3,3))
+        processed = cv2.morphologyEx(thresh, cv2.MORPH_OPEN, kernel)
+        return processed
+    except Exception as e:
+        logger.error(f"Preprocessing failed: {str(e)}")
+        return plate_img
+
+
+def try_template_matching(plate_img, debug_id):
+    # Placeholder: return None to skip or add logic for template matching if needed
+    return None
+
+def validate_plate(text):
+    if not text or text == "UNKNOWN":
+        return "UNKNOWN"
+    # Basic cleanup and validation (you can enhance this)
+    cleaned = re.sub(r'[^A-Z0-9-]', '', text.upper())
+    return cleaned if 5 <= len(cleaned) <= 12 else "UNKNOWN"
+
+def validate_plate_candidate(text):
+    return validate_plate(text)
+
+
+
+# OCR and Detection Functions
+def perform_ocr(plate_img, debug_id):
+    
+    try:
+        # Save original image for debugging
+        orig_path = os.path.join(DEBUG_FOLDER, f"{debug_id}_original.jpg")
+        cv2.imwrite(orig_path, plate_img)
+        
+        # First try direct template matching for common patterns
+        template_result = try_template_matching(plate_img, debug_id)
+        if template_result:
+            logger.info(f"Template matching succeeded: {template_result}")
+            return template_result
+        
+        # Try multiple preprocessing methods
+        results = []
+        
+        # Method 1: Standard preprocessing
+        processed1 = preprocess_plate(plate_img)
+        proc_path1 = os.path.join(DEBUG_FOLDER, f"{debug_id}_processed1.jpg")
+        cv2.imwrite(proc_path1, processed1)
+        
+        # (Simplified version - just placeholders for compilation)
+        # In actual code, implement the necessary OCR functions
+        thresh = processed1  # Placeholder
+        yellow_processed = processed1  # Placeholder
+        
+        # EasyOCR on different processed images with configurations for license plates
+        easy_result1 = reader.readtext(
+            processed1,
+            allowlist='ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789- ',
+            min_size=10,
+            contrast_ths=0.2,
+            adjust_contrast=0.7
+        )
+        
+        easy_result2 = reader.readtext(
+            thresh,
+            allowlist='ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789- ',
+            min_size=10,
+            contrast_ths=0.2,
+            adjust_contrast=0.7
+        )
+        
+        easy_result3 = reader.readtext(
+            yellow_processed,
+            allowlist='ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789- ',
+            min_size=10,
+            contrast_ths=0.2,
+            adjust_contrast=0.7
+        )
+        
+        easy_result4 = reader.readtext(
+            plate_img,
+            allowlist='ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789- ',
+            min_size=10,
+            contrast_ths=0.2,
+            adjust_contrast=0.7
+        )
+        
+        # Tesseract with different configs optimized for license plates
+        tess_configs = [
+            r'--oem 3 --psm 6 -c tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-',
+            r'--oem 3 --psm 7 -c tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-',
+            r'--oem 3 --psm 8 -c tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-',
+            r'--oem 3 --psm 6 -c tessedit_char_whitelist=0123456789-',  # Numbers only
+            r'--oem 3 --psm 13 -c tessedit_char_whitelist=0123456789-',  # Raw line
+        ]
+        
+        # Collect all results
+        for config in tess_configs:
+            tess_text1 = pytesseract.image_to_string(processed1, config=config).strip()
+            tess_text2 = pytesseract.image_to_string(thresh, config=config).strip()
+            tess_text3 = pytesseract.image_to_string(yellow_processed, config=config).strip()
+            tess_text4 = pytesseract.image_to_string(plate_img, config=config).strip()
+            
+            if tess_text1: results.append(tess_text1)
+            if tess_text2: results.append(tess_text2)
+            if tess_text3: results.append(tess_text3)
+            if tess_text4: results.append(tess_text4)
+        
+        # Collect EasyOCR results
+        all_easy_results = [easy_result1, easy_result2, easy_result3, easy_result4]
+        for easy_result in all_easy_results:
+            if easy_result:
+                for r in easy_result:
+                    if len(r) >= 2:  # Make sure it has the expected structure
+                        results.append(r[1])
+        
+        # Save all candidate text results for debugging
+        debug_txt = os.path.join(DEBUG_FOLDER, f"{debug_id}_candidates.txt")
+        with open(debug_txt, 'w') as f:
+            for i, res in enumerate(results):
+                f.write(f"Candidate {i+1}: {res}\n")
+        
+        # Look specifically for the pattern XX-XXX-XX which is common for these plates
+        for result in results:
+            if re.search(r'\d{2}-\d{3}-\d{2}', result):
+                match = re.search(r'\d{2}-\d{3}-\d{2}', result)
+                return match.group(0)
+        
+        # If we have results, attempt to find the best match
+        if results:
+            # Clean up results and find the best match
+            clean_results = [validate_plate_candidate(r) for r in results]
+            clean_results = [r for r in clean_results if r != "UNKNOWN"]
+            
+            if clean_results:
+                # Return most common result or first valid result
+                counts = Counter(clean_results)
+                return counts.most_common(1)[0][0]
+                
+        # If all else fails, try to reconstruct from the numbers found
+        all_digits = []
+        for result in results:
+            digits = re.findall(r'\d+', result)
+            all_digits.extend(digits)
+            
+        if len(all_digits) >= 3:
+            reconstructed = f"{all_digits[0]}-{all_digits[1]}-{all_digits[2]}"
+            logger.info(f"Reconstructed from digits: {reconstructed}")
+            return reconstructed
+                
+        # Last resort - return any non-empty result
+        for result in results:
+            if result.strip():
+                return result.strip()
+                
+        return "UNKNOWN"
+        
+    except Exception as e:
+        logger.error(f"OCR failed: {str(e)}")
+        # Try one more approach if all else fails
+        try:
+            simple_text = pytesseract.image_to_string(plate_img).strip()
+            if simple_text:
+                return simple_text
+        except:
+            pass
+        return "UNKNOWN"
+
+# Error Handling
+def error_response(message):
+    """Return error template with message"""
+    logger.error(message)
+    return render_template('index.html', error=message)
+
+def process_vehicle_crop(vehicle_img, model_type, debug_id, original_img, original_coords):
+    """Process individual vehicle crop for license plate detection and OCR"""
+    x1, y1, x2, y2 = original_coords
+    plate_text = "UNKNOWN"
+    confidence = 0.0
+    detected = False
+    display_img = original_img.copy()
+    
+    # Draw bounding box for vehicle based on detection type
+    if model_type == "overloaded":
+        box_color = (0, 255, 0)  # Green for overloaded
+        cv2.rectangle(display_img, (x1, y1), (x2, y2), box_color, 2)
+        cv2.putText(display_img, f"Overloaded: {confidence:.2f}", 
+                   (x1, y1-10), cv2.FONT_HERSHEY_SIMPLEX, 
+                   0.5, box_color, 2)
+    else:  # overcrowded
+        box_color = (255, 0, 0)  # Blue for overcrowded
+        cv2.rectangle(display_img, (x1, y1), (x2, y2), box_color, 2)
+        cv2.putText(display_img, f"Overcrowded: {confidence:.2f}", 
+                   (x1, y1-10), cv2.FONT_HERSHEY_SIMPLEX, 
+                   0.5, box_color, 2)
+    
+    # Save vehicle crop for debugging
+    vehicle_debug_path = os.path.join(DEBUG_FOLDER, f"{debug_id}_{model_type}_vehicle.jpg")
+    cv2.imwrite(vehicle_debug_path, vehicle_img)
+    
+    # Detect license plate
+    plate_results = plate_model(vehicle_img)
+    
+    for plate in plate_results:
+        if plate.boxes:
+            best_conf = 0
+            best_plate = None
+            
+            # Find the highest confidence plate
+            for plate_box in plate.boxes:
+                plate_conf = float(plate_box.conf.item())
+                if plate_conf > best_conf:
+                    best_conf = plate_conf
+                    best_plate = plate_box
+            
+            if best_plate:
+                px1, py1, px2, py2 = map(int, best_plate.xyxy[0].tolist())
+                logger.info(f"Detected license plate: coords=({px1},{py1},{px2},{py2}), conf={best_conf}")
+                
+                # Validate plate coordinates
+                if px1 < 0: px1 = 0
+                if py1 < 0: py1 = 0
+                if px2 > vehicle_img.shape[1]: px2 = vehicle_img.shape[1]
+                if py2 > vehicle_img.shape[0]: py2 = vehicle_img.shape[0]
+                
+                if px1 >= px2 or py1 >= py2:
+                    logger.warning(f"Invalid plate coordinates: ({px1},{py1},{px2},{py2})")
+                    continue
+                
+                # Draw bounding box for plate on vehicle crop
+                cv2.rectangle(vehicle_img, (px1, py1), (px2, py2), (0, 0, 255), 2)
+                
+                # Extract plate image
+                plate_img = vehicle_img[py1:py2, px1:px2]
+                if plate_img.size > 0:
+                    logger.info(f"License plate extracted: shape={plate_img.shape}")
+                    
+                    # Call OCR
+                    raw_text = perform_ocr(plate_img, f"{debug_id}_{model_type}")
+                    logger.info(f"OCR raw text: '{raw_text}'")
+                    
+                    # Validate plate text
+                    plate_text = validate_plate(raw_text)
+                    logger.info(f"Validated plate text: '{plate_text}'")
+                    
+                    # Update display image
+                    cv2.rectangle(display_img, 
+                                (x1+px1, y1+py1), 
+                                (x1+px2, y1+py2), 
+                                (0, 0, 255), 2)
+                    cv2.putText(display_img, f"Plate: {plate_text}", 
+                               (x1, y1+py2+20), 
+                               cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0,0,255), 2)
+                    detected = True
+                    confidence = best_conf
+                else:
+                    logger.warning("Plate crop is empty")
+    
+    return detected, display_img, plate_text, confidence
+
+def process_detection(img_path):
+    """Main detection pipeline with support for multiple detection models"""
+    debug_id = datetime.now().strftime("%Y%m%d%H%M%S")
+    detections = []  # List to store all successful detections
+    
+    try:
+        img = cv2.imread(img_path)
+        if img is None:
+            raise ValueError("Invalid image file")
+            
+        # Log the image dimensions for debugging
+        logger.info(f"Processing image: {img_path}, dimensions: {img.shape}")
+        
+        # Create combined display image
+        combined_display_img = img.copy()
+        
+        # Detect overloaded vehicles
+        logger.info("Running overloaded vehicle detection")
+        overload_results = overload_model(img, conf=0.1)
+        
+        for result in overload_results:
+            for box in result.boxes:
+                cls_id = int(box.cls.item())
+                conf = float(box.conf.item())
+                
+                if conf > 0.1 and cls_id == 1:  # Assuming class 1 is overloaded vehicle
+                    x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
+                    logger.info(f"Detected overloaded vehicle: coords=({x1},{y1},{x2},{y2}), conf={conf}")
+                    
+                    # Validate coordinates
+                    if (x1 >= x2) or (y1 >= y2) or (x2 > img.shape[1]) or (y2 > img.shape[0]):
+                        logger.warning(f"Invalid coordinates: ({x1},{y1},{x2},{y2})")
+                        continue
+                        
+                    # Process vehicle crop
+                    vehicle_img = img[y1:y2, x1:x2]
+                    detected, display_img, plate_text, plate_conf = process_vehicle_crop(
+                        vehicle_img, 
+                        "overloaded", 
+                        f"{debug_id}_overloaded", 
+                        img,
+                        (x1, y1, x2, y2)
+                    )
+                    
+                    if detected:
+                        # Add to detections list
+                        detections.append({
+                            "type": "overloaded",
+                            "display_img": display_img,
+                            "plate_text": plate_text,
+                            "confidence": conf,
+                            "plate_confidence": plate_conf
+                        })
+                        
+                        # Update combined display
+                        combined_display_img = display_img.copy()
+        
+        # Detect overcrowded bikes
+        logger.info("Running overcrowded bike detection")
+        overcrowded_results = overcrowded_model(img, conf=0.1)
+        
+        for result in overcrowded_results:
+            for box in result.boxes:
+                cls_id = int(box.cls.item())
+                conf = float(box.conf.item())
+                
+                if conf > 0.1:  # Adjust class ID based on your model
+                    x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
+                    logger.info(f"Detected overcrowded bike: coords=({x1},{y1},{x2},{y2}), conf={conf}")
+                    
+                    # Validate coordinates
+                    if (x1 >= x2) or (y1 >= y2) or (x2 > img.shape[1]) or (y2 > img.shape[0]):
+                        logger.warning(f"Invalid coordinates: ({x1},{y1},{x2},{y2})")
+                        continue
+                        
+                    # Process vehicle crop
+                    vehicle_img = img[y1:y2, x1:x2]
+                    detected, display_img, plate_text, plate_conf = process_vehicle_crop(
+                        vehicle_img, 
+                        "overcrowded", 
+                        f"{debug_id}_overcrowded", 
+                        img,
+                        (x1, y1, x2, y2)
+                    )
+                    
+                    if detected:
+                        # Add to detections list
+                        detections.append({
+                            "type": "overcrowded",
+                            "display_img": display_img,
+                            "plate_text": plate_text,
+                            "confidence": conf,
+                            "plate_confidence": plate_conf
+                        })
+                        
+                        # Update combined display if no previous detection
+                        if len(detections) == 1:
+                            combined_display_img = display_img.copy()
+                        else:
+                            # If we already have a detection, add this one's boxes to the combined image
+                            # Get the latest vehicle box coordinates
+                            for d in detections:
+                                if d["type"] == "overcrowded":
+                                    # Draw the overcrowded vehicle box on the combined image
+                                    # Note: We would need to store the coordinates in the detections dict for this to work properly
+                                    # This is a simplified version that just uses the latest display image for overcrowded
+                                    cv2.rectangle(combined_display_img, (x1, y1), (x2, y2), (255, 0, 0), 2)
+                                    cv2.putText(combined_display_img, f"Overcrowded: {conf:.2f}", 
+                                              (x1, y1-10), cv2.FONT_HERSHEY_SIMPLEX, 
+                                              0.5, (255, 0, 0), 2)
+                                    # Add the plate text
+                                    cv2.putText(combined_display_img, f"Plate: {plate_text}", 
+                                              (x1, y1+20), 
+                                              cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0,0,255), 2)
+        
+        # Log the detection results
+        logger.info(f"Detection results: {len(detections)} detections")
+        
+        # Create a debug summary file
+        with open(os.path.join(DEBUG_FOLDER, f"detection_summary_{debug_id}.txt"), "w") as f:
+            f.write(f"Image: {img_path}\n")
+            f.write(f"Number of detections: {len(detections)}\n")
+            for i, detection in enumerate(detections):
+                f.write(f"\nDetection {i+1}:\n")
+                f.write(f"Type: {detection['type']}\n")
+                f.write(f"Plate text: {detection['plate_text']}\n")
+                f.write(f"Confidence: {detection['confidence']}\n")
+        
+        if detections:
+            # Save the combined display image
+            combined_path = os.path.join(RESULTS_FOLDER, f"combined_{debug_id}.jpg")
+            cv2.imwrite(combined_path, combined_display_img)
+            
+            return True, combined_display_img, detections
+        
+        return False, None, []
+        
+    except Exception as e:
+        logger.error(f"Detection failed: {str(e)}")
+        return False, None, []
+    
+@app.route('/download/result/<filename>')
+@login_required()
+def download_result(filename):
+    """Download processed image"""
+    try:
+        return send_from_directory(RESULTS_FOLDER, filename, as_attachment=True)
+    except Exception as e:
+        logger.error(f"Download failed: {str(e)}")
+        abort(404)
+
+@app.route('/download/text/<filename>')
+@login_required()
+def download_text(filename):
+    """Download OCR text file"""
+    try:
+        return send_from_directory(OCR_FOLDER, filename, as_attachment=True)
+    except Exception as e:
+        logger.error(f"Text download failed: {str(e)}")
+        abort(404)
+
+def process_upload():
+    if 'user_id' not in session:
+        return redirect(url_for('login'))
+    if 'file' not in request.files:
+        return error_response("No file uploaded")
+    
+    file = request.files['file']
+    if not file or file.filename == '':
+        return error_response("No selected file")
+    
+    try:
+        filename = secure_filename(file.filename)
+        upload_path = os.path.join(UPLOAD_FOLDER, filename)
+        file.save(upload_path)
+        detected, result_img, detections = process_detection(upload_path)
+        
+        if detected and result_img is not None and detections:
+            result_filename = f"result_{filename}"
+            result_path = os.path.join(RESULTS_FOLDER, result_filename)
+            cv2.imwrite(result_path, result_img)
+            
+            # Get the location from the form or default to 'Unknown'
+            location = request.form.get('location', 'Unknown')
+            
+            # Create a log entry for each detection
+for detection in detections:
+    detection_type = detection["type"]
+    plate_text = detection["plate_text"]
+    confidence = detection["confidence"]
+    
+    # Save individual detection image
+    detection_filename = f"{detection_type}_{datetime.now().strftime('%Y%m%d%H%M%S')}_{plate_text}.jpg"
+    detection_path = os.path.join(RESULTS_FOLDER, detection_filename)
+    cv2.imwrite(detection_path, detection["display_img"])
+    
+    # Create a new detection log entry
+    new_log = DetectionLog(
+        user_id=session['user_id'],
+        plate_number=plate_text,
+        confidence=confidence,
+        image_path=detection_path,
+        location=location,
+        detection_type=detection_type
+    )
+    db.session.add(new_log)
+    
+db.session.commit()
+
+# Redirect to the dashboard with success message
+return redirect(url_for('dashboard', success=f"Detection completed successfully. Found {len(detections)} vehicles."))
+
+else:
+    return error_response("No vehicles detected")
+
+except Exception as e:
+    logger.error(f"Processing failed: {str(e)}")
+    return error_response(f"Processing failed: {str(e)}")
+
+# Camera handling routes
+@app.route('/start_camera')
+@login_required()
+def start_camera():
+    """Start camera for live detection"""
+    global camera, is_camera_active
+    
+    with camera_lock:
+        if camera is None:
+            try:
+                camera = cv2.VideoCapture(0)
+                if not camera.isOpened():
+                    return jsonify({'success': False, 'message': 'Failed to open camera'})
+                is_camera_active = True
+                return jsonify({'success': True})
+            except Exception as e:
+                logger.error(f"Camera start failed: {str(e)}")
+                return jsonify({'success': False, 'message': str(e)})
+        else:
+            is_camera_active = True
+            return jsonify({'success': True, 'message': 'Camera already running'})
+
+@app.route('/stop_camera')
+@login_required()
+def stop_camera():
+    """Stop camera streaming"""
+    global camera, is_camera_active
+    
+    with camera_lock:
+        if camera is not None:
+            is_camera_active = False
+            camera.release()
+            camera = None
+    
+    return jsonify({'success': True})
+
+def generate_frames():
+    """Generator function for camera streaming"""
+    global camera, is_camera_active
+    
+    while True:
+        with camera_lock:
+            if not is_camera_active or camera is None:
+                break
+                
+            success, frame = camera.read()
+            if not success:
+                break
+                
+            # Detect in frame (simplified detection for streaming)
+            try:
+                # First check for overloaded vehicles
+                overload_results = overload_model(frame, conf=0.3)
+                
+                # Draw rectangles for overloaded vehicles
+                for result in overload_results:
+                    for box in result.boxes:
+                        conf = float(box.conf.item())
+                        if conf > 0.3:
+                            x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
+                            cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
+                            cv2.putText(frame, f"Overloaded: {conf:.2f}", 
+                                        (x1, y1-10), cv2.FONT_HERSHEY_SIMPLEX, 
+                                        0.5, (0, 255, 0), 2)
+                
+                # Then check for overcrowded bikes
+                overcrowded_results = overcrowded_model(frame, conf=0.3)
+                
+                # Draw rectangles for overcrowded bikes
+                for result in overcrowded_results:
+                    for box in result.boxes:
+                        conf = float(box.conf.item())
+                        if conf > 0.3:
+                            x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
+                            cv2.rectangle(frame, (x1, y1), (x2, y2), (255, 0, 0), 2)
+                            cv2.putText(frame, f"Overcrowded: {conf:.2f}", 
+                                        (x1, y1-10), cv2.FONT_HERSHEY_SIMPLEX, 
+                                        0.5, (255, 0, 0), 2)
+                
+                # Resize for streaming efficiency
+                frame = cv2.resize(frame, (640, 480))
+                
+            except Exception as e:
+                logger.error(f"Frame processing error: {str(e)}")
+                cv2.putText(frame, "Processing Error", (50, 50), 
+                            cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2)
+            
+            # Convert to JPEG
+            ret, buffer = cv2.imencode('.jpg', frame)
+            frame = buffer.tobytes()
+            
+        # Yield frame for streaming
+        yield (b'--frame\r\n'
+               b'Content-Type: image/jpeg\r\n\r\n' + frame + b'\r\n')
+        
+        # Control rate
+        time.sleep(0.04)  # ~25 FPS
+
+@app.route('/video_feed')
+@login_required()
+def video_feed():
+    """Route for streaming video"""
+    return Response(generate_frames(),
+                    mimetype='multipart/x-mixed-replace; boundary=frame')
+
+@app.route('/live_detection')
+@login_required()
+def live_detection():
+    """Page for live camera detection"""
+    return render_template('live_detection.html')
+
+@app.route('/capture_frame')
+@login_required()
+def capture_frame():
+    """Capture current frame and process it"""
+    global camera
+    
+    try:
+        with camera_lock:
+            if camera is None or not is_camera_active:
+                return jsonify({'success': False, 'message': 'Camera not active'})
+                
+            success, frame = camera.read()
+            if not success:
+                return jsonify({'success': False, 'message': 'Failed to capture frame'})
+                
+            # Save frame
+            timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
+            frame_path = os.path.join(UPLOAD_FOLDER, f"capture_{timestamp}.jpg")
+            cv2.imwrite(frame_path, frame)
+            
+            # Process the captured frame
+            detected, result_img, detections = process_detection(frame_path)
+            
+            if detected and result_img is not None and detections:
+                result_filename = f"result_capture_{timestamp}.jpg"
+                result_path = os.path.join(RESULTS_FOLDER, result_filename)
+                cv2.imwrite(result_path, result_img)
+                
+                # Set default location for live capture
+                location = "Live Capture"
+                
+                # Create log entries for each detection
+                for detection in detections:
+                    detection_type = detection["type"]
+                    plate_text = detection["plate_text"]
+                    confidence = detection["confidence"]
+                    
+                    # Save individual detection image
+                    detection_filename = f"{detection_type}_{timestamp}_{plate_text}.jpg"
+                    detection_path = os.path.join(RESULTS_FOLDER, detection_filename)
+                    cv2.imwrite(detection_path, detection["display_img"])
+                    
+                    # Create a new detection log entry
+                    new_log = DetectionLog(
+                        user_id=session['user_id'],
+                        plate_number=plate_text,
+                        confidence=confidence,
+                        image_path=detection_path,
+                        location=location,
+                        detection_type=detection_type
+                    )
+                    db.session.add(new_log)
+                    
+                db.session.commit()
+                
+                return jsonify({
+                    'success': True, 
+                    'message': f'Captured and processed. Found {len(detections)} vehicles.',
+                    'detections': len(detections),
+                    'image_url': url_for('static', filename=f'results/{result_filename}')
+                })
+            else:
+                return jsonify({'success': False, 'message': 'No vehicles detected'})
+                
+    except Exception as e:
+        logger.error(f"Frame capture failed: {str(e)}")
+        return jsonify({'success': False, 'message': f'Processing error: {str(e)}'})
+
+# Analytics routes
+@app.route('/analytics')
+@login_required()
+def analytics():
+    """Analytics dashboard"""
+    
+    # Get detection stats by day for the last 30 days
+    thirty_days_ago = datetime.now() - timedelta(days=30)
+    daily_stats = db.session.query(
+        db.func.date(DetectionLog.timestamp).label('date'),
+        db.func.count(DetectionLog.id).label('count')
+    ).filter(
+        DetectionLog.user_id == session['user_id'],
+        DetectionLog.timestamp >= thirty_days_ago
+    ).group_by(
+        db.func.date(DetectionLog.timestamp)
+    ).order_by(
+        db.func.date(DetectionLog.timestamp)
+    ).all()
+    
+    # Get detection counts by type
+    type_stats = db.session.query(
+        DetectionLog.detection_type,
+        db.func.count(DetectionLog.id).label('count')
+    ).filter(
+        DetectionLog.user_id == session['user_id']
+    ).group_by(
+        DetectionLog.detection_type
+    ).all()
+    
+    # Get top 5 most detected plates
+    top_plates = db.session.query(
+        DetectionLog.plate_number,
+        db.func.count(DetectionLog.id).label('count')
+    ).filter(
+        DetectionLog.user_id == session['user_id'],
+        DetectionLog.plate_number != 'UNKNOWN'
+    ).group_by(
+        DetectionLog.plate_number
+    ).order_by(
+        db.func.count(DetectionLog.id).desc()
+    ).limit(5).all()
+    
+    # Get locations data
+    location_stats = db.session.query(
+        DetectionLog.location,
+        db.func.count(DetectionLog.id).label('count')
+    ).filter(
+        DetectionLog.user_id == session['user_id']
+    ).group_by(
+        DetectionLog.location
+    ).order_by(
+        db.func.count(DetectionLog.id).desc()
+    ).all()
+    
+    return render_template(
+        'analytics.html',
+        daily_stats=daily_stats,
+        type_stats=type_stats,
+        top_plates=top_plates,
+        location_stats=location_stats
+    )
+
+# Settings and profile routes
+@app.route('/profile')
+@login_required()
+def profile():
+    """User profile page"""
+    user = User.query.get(session['user_id'])
+    return render_template('profile.html', user=user)
+
+@app.route('/update_profile', methods=['POST'])
+@login_required()
+def update_profile():
+    """Update user profile"""
+    user = User.query.get(session['user_id'])
+    
+    if user:
+        user.username = request.form.get('username', user.username)
+        user.email = request.form.get('email', user.email)
+        
+        # Check if password update is requested
+        if request.form.get('password') and request.form.get('password') == request.form.get('confirm_password'):
+            user.password = generate_password_hash(request.form.get('password'))
+            
+        db.session.commit()
+        return redirect(url_for('profile', success='Profile updated successfully'))
+        
+    return redirect(url_for('profile', error='Failed to update profile'))
+
+# API routes for integration
+@app.route('/api/detect', methods=['POST'])
+def api_detect():
+    """API endpoint for detection"""
+    
+    # Check if API key is valid (simplified)
+    api_key = request.headers.get('X-API-Key')
+    if not api_key or api_key != os.getenv('API_KEY', 'test-api-key'):
+        return jsonify({'success': False, 'message': 'Invalid API key'}), 401
+        
+    if 'file' not in request.files:
+        return jsonify({'success': False, 'message': 'No file uploaded'}), 400
+        
+    file = request.files['file']
+    if not file or file.filename == '':
+        return jsonify({'success': False, 'message': 'No selected file'}), 400
+        
+    try:
+        filename = secure_filename(file.filename)
+        upload_path = os.path.join(UPLOAD_FOLDER, filename)
+        file.save(upload_path)
+        
+        # Process the image
+        detected, result_img, detections = process_detection(upload_path)
+        
+        if detected and result_img is not None and detections:
+            result_filename = f"api_result_{filename}"
+            result_path = os.path.join(RESULTS_FOLDER, result_filename)
+            cv2.imwrite(result_path, result_img)
+            
+            # Get location from request
+            location = request.form.get('location', 'API Upload')
+            
+            # Process results
+            results = []
+            for detection in detections:
+                detection_type = detection["type"]
+                plate_text = detection["plate_text"]
+                confidence = detection["confidence"]
+                
+                # Add to results
+                results.append({
+                    'type': detection_type,
+                    'plate_number': plate_text,
+                    'confidence': confidence
+                })
+                
+                # Only save to database if user ID is provided
+                if request.form.get('user_id'):
+                    try:
+                        user_id = int(request.form.get('user_id'))
+                        user = User.query.get(user_id)
+                        
+                        if user:
+                            # Save detection image
+                            detection_filename = f"{detection_type}_{datetime.now().strftime('%Y%m%d%H%M%S')}_{plate_text}.jpg"
+                            detection_path = os.path.join(RESULTS_FOLDER, detection_filename)
+                            cv2.imwrite(detection_path, detection["display_img"])
+                            
+                            # Create log entry
+                            new_log = DetectionLog(
+                                user_id=user_id,
+                                plate_number=plate_text,
+                                confidence=confidence,
+                                image_path=detection_path,
+                                location=location,
+                                detection_type=detection_type
+                            )
+                            db.session.add(new_log)
+                    except:
+                        pass
+                        
+            if request.form.get('user_id'):
+                db.session.commit()
+                
+            return jsonify({
+                'success': True,
+                'message': f'Detection completed. Found {len(detections)} vehicles.',
+                'results': results,
+                'result_image_url': url_for('static', filename=f'results/{result_filename}', _external=True)
+            })
+            
+        else:
+            return jsonify({'success': False, 'message': 'No vehicles detected'}), 404
+            
+    except Exception as e:
+        logger.error(f"API detection failed: {str(e)}")
+        return jsonify({'success': False, 'message': str(e)}), 500
+
+# Main entry point
+if __name__ == '__main__':
+    with app.app_context():
+        # Create database tables if they don't exist
+        db.create_all()
+        
+        # Check if admin user exists
+        admin = User.query.filter_by(username='admin').first()
+        if not admin:
+            # Create admin user
+            admin_password = generate_password_hash(os.getenv('ADMIN_PASSWORD', 'admin123'))
+            admin = User(
+                username='admin',
+                email='admin@example.com',
+                password=admin_password,
+                role='admin'
+            )
+            db.session.add(admin)
+            db.session.commit()
+            
+    # Start the server
+    app.run(debug=True, host='0.0.0.0', port=5000) check the syntex error and give me full code
